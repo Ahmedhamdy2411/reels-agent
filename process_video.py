@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import base64
 import subprocess
 import requests
 from faster_whisper import WhisperModel
@@ -68,7 +69,7 @@ def download_telegram_file(file_id: str, out_path: str):
 
 def download_drive_file(url: str, out_path: str):
     subprocess.run(
-        ["gdown",  url, "-O", out_path],
+        ["gdown", url, "-O", out_path],
         check=True,
     )
 
@@ -93,10 +94,37 @@ def fmt_ass_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def generate_arabic_ass(video_path: str, ass_path: str):
-    model = WhisperModel("small", device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(video_path, language="ar", vad_filter=True)
+def parse_srt_to_ass_lines(srt_text: str):
+    lines = []
+    blocks = re.split(r"\n\s*\n", srt_text.strip())
+    for block in blocks:
+        rows = [x.strip() for x in block.splitlines() if x.strip()]
+        if len(rows) < 2:
+            continue
+        ts_idx = 0 if "-->" in rows[0] else 1
+        if ts_idx >= len(rows) or "-->" not in rows[ts_idx]:
+            continue
+        start_raw, end_raw = [p.strip() for p in rows[ts_idx].split("-->")[:2]]
+        txt = " ".join(rows[ts_idx + 1:]).strip()
+        if not txt:
+            continue
 
+        def to_ass(t):
+            t = t.replace(",", ".")
+            parts = t.split(":")
+            if len(parts) == 3:
+                return f"{int(parts[0])}:{int(parts[1]):02d}:{float(parts[2]):05.2f}"
+            if len(parts) == 2:
+                return f"0:{int(parts[0]):02d}:{float(parts[1]):05.2f}"
+            return "0:00:00.00"
+
+        lines.append(
+            f"Dialogue: 0,{to_ass(start_raw)},{to_ass(end_raw)},Reels,,0,0,0,,\u200f{txt}"
+        )
+    return lines
+
+
+def generate_arabic_ass(video_path: str, ass_path: str):
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -110,6 +138,63 @@ Style: Reels,Noto Sans Arabic,68,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
+    if GEMINI_API_KEY:
+        try:
+            audio_path = "temp_audio.mp3"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", video_path,
+                    "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+                    audio_path,
+                ],
+                check=True,
+            )
+            with open(audio_path, "rb") as af:
+                audio_b64 = base64.b64encode(af.read()).decode("utf-8")
+
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+            )
+            prompt = (
+                "فرّغ الكلام العربي في الصوت ده بدقة تامة (بدون اختراع كلمات لو مش واضحة). "
+                "رجّع النتيجة بصيغة SRT فقط بالتوقيت الصحيح، بدون أي مقدمة أو شرح أو علامات كود."
+            )
+            r = requests.post(
+                url,
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {
+                                    "inline_data": {
+                                        "mime_type": "audio/mp3",
+                                        "data": audio_b64,
+                                    }
+                                },
+                            ]
+                        }
+                    ]
+                },
+                timeout=90,
+            )
+            r.raise_for_status()
+            srt_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            srt_text = srt_text.replace("```srt", "").replace("```", "").strip()
+            ass_lines = parse_srt_to_ass_lines(srt_text)
+            if ass_lines:
+                with open(ass_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join([header] + ass_lines))
+                plain_text = " ".join(
+                    l.split(",,", 1)[-1].replace("\u200f", "") for l in ass_lines
+                )
+                return True, plain_text
+        except Exception as e:
+            print(f"Gemini audio fallback to Whisper: {e}")
+
+    model = WhisperModel("small", device="cpu", compute_type="int8")
+    segments, _ = model.transcribe(video_path, language="ar", vad_filter=True)
     lines = [header]
     transcript_parts = []
     for seg in segments:
@@ -117,9 +202,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if not txt:
             continue
         transcript_parts.append(txt)
-        start = fmt_ass_time(seg.start)
-        end = fmt_ass_time(seg.end)
-        lines.append(f"Dialogue: 0,{start},{end},Reels,,0,0,0,,\u200f{txt}")
+        lines.append(
+            f"Dialogue: 0,{fmt_ass_time(seg.start)},{fmt_ass_time(seg.end)},Reels,,0,0,0,,\u200f{txt}"
+        )
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
