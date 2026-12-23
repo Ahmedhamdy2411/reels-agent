@@ -6,6 +6,7 @@ from faster_whisper import WhisperModel
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 API = f"https://api.telegram.org/bot{TOKEN}"
 
 
@@ -73,22 +74,61 @@ Style: Reels,Noto Sans Arabic,68,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     lines = [header]
+    transcript_parts = []
     for seg in segments:
         txt = seg.text.strip().replace("\n", " ")
         if not txt:
             continue
+        transcript_parts.append(txt)
         start = fmt_ass_time(seg.start)
         end = fmt_ass_time(seg.end)
-        # \u200f يثبّت اتجاه النص العربي من اليمين لليسار
         lines.append(f"Dialogue: 0,{start},{end},Reels,,0,0,0,,\u200f{txt}")
 
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    return len(lines) > 1
+    return len(lines) > 1, " ".join(transcript_parts)
+
+
+def generate_smart_caption(transcript: str, user_note: str) -> str:
+    topic = user_note.strip() or "الفيديو"
+    fallback = (
+        f"✅ الريلز جاهز (9:16 + تلوين سينمائي + صوت محسّن + كابشن عربي)\n\n"
+        f"🎯 3 أفكار Hook لأول 3 ثواني:\n"
+        f"1) لو لسه بتعمل {topic} بالطريقة العادية، استنى شوف دي!\n"
+        f"2) غلطة واحدة في {topic} بتضيع النتيجة كلها...\n"
+        f"3) ده السر اللي فرق معايا جداً في {topic} 👇\n\n"
+        f"📝 هاشتاجز:\n#ريلز #محتوى #اكسبلور #نصائح #reels #viral #egypt"
+    )
+    if not GEMINI_API_KEY or not transcript.strip():
+        return fallback
+
+    prompt = (
+        "أنت خبير تسويق ومحتوى ريلز مصري. ده النص المفرغ من فيديو ريلز:\n"
+        f"\"{transcript[:3000]}\"\n"
+        f"ملاحظة إضافية من صاحب الفيديو: {topic}\n\n"
+        "اكتب رد قصير ومنظم وجاهز للنسخ (أقل من 900 حرف) باللهجة المصرية يحتوي على:\n"
+        "1) 3 أفكار Hook قوية جداً لأول 3 ثواني مبنية على كلام الفيديو نفسه.\n"
+        "2) كابشن قصير جذاب للنشر.\n"
+        "3) 8 هاشتاجز مناسبة (عربي وإنجليزي)."
+    )
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        )
+        r = requests.post(
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        r.raise_for_status()
+        ai_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return f"✅ الريلز جاهز!\n\n{ai_text}"[:1000]
+    except Exception:
+        return fallback
 
 
 def process_reel(inp: str, out: str):
-    # 1) قص الصمت تلقائياً
     trimmed = "trimmed.mp4"
     try:
         subprocess.run(
@@ -99,14 +139,13 @@ def process_reel(inp: str, out: str):
     except Exception:
         src = inp
 
-    # 2) تفريغ الكلام وإنشاء كابشن عربي سليم بـ ASS
     has_subs = False
+    transcript = ""
     try:
-        has_subs = generate_arabic_ass(src, "subs.ass")
+        has_subs, transcript = generate_arabic_ass(src, "subs.ass")
     except Exception as e:
         print(f"Subtitle generation skipped: {e}")
 
-    # 3) مقاس ريلز 9:16 + تلوين سينمائي + حرق الكابشن العربي + تحسين الصوت
     vf_parts = [
         "scale=1080:1920:force_original_aspect_ratio=increase",
         "crop=1080:1920",
@@ -138,6 +177,7 @@ def process_reel(inp: str, out: str):
         ],
         check=True,
     )
+    return transcript
 
 
 def send_video(path: str, caption: str):
@@ -161,20 +201,10 @@ def main():
         send_message("ما لقيتش فيديو جديد في الشات. ابعت فيديو أقل من 20MB وشغّل الـ Workflow تاني.")
         sys.exit(0)
 
-    send_message("استلمت الفيديو، جاري القص وتحسين الصوت + التلوين السينمائي + الكابشن العربي...")
+    send_message("استلمت الفيديو، جاري المونتاج والكابشن العربي وكتابة الهوكات بالذكاء الاصطناعي...")
     download_file(file_id, "input.mp4")
-    process_reel("input.mp4", "reel_ready.mp4")
-
-    topic = user_note.strip() or "الفيديو"
-    caption = (
-        f"✅ الريلز جاهز (9:16 + تلوين سينمائي + صوت محسّن + كابشن عربي)\n\n"
-        f"🎯 3 أفكار Hook لأول 3 ثواني:\n"
-        f"1) لو لسه بتعمل {topic} بالطريقة العادية، استنى شوف دي!\n"
-        f"2) غلطة واحدة في {topic} بتضيع النتيجة كلها...\n"
-        f"3) ده السر اللي فرق معايا جداً في {topic} 👇\n\n"
-        f"📝 هاشتاجز مقترحة:\n"
-        f"#ريلز #محتوى #اكسبلور #نصائح #reels #viral #egypt"
-    )
+    transcript = process_reel("input.mp4", "reel_ready.mp4")
+    caption = generate_smart_caption(transcript, user_note)
     send_video("reel_ready.mp4", caption)
 
 
