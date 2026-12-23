@@ -177,7 +177,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 audio_b64 = base64.b64encode(af.read()).decode("utf-8")
 
             prompt = (
-                "فرّغ الكلام العربي في الصوت ده بدقة تامة (بدون اختراع كلمات لو مش واضحة). "
+                "فرّغ كل كلمة عربية مسموعة في الصوت ده من أول ثانية لآخر ثانية بدقة تامة "
+                "(لو تلاوة قرآن أو كلام هادي اكتبه كامل وصحيح). "
                 "رجّع النتيجة بصيغة SRT فقط بالتوقيت الصحيح، بدون أي مقدمة أو شرح أو علامات كود."
             )
             srt_text = call_gemini(
@@ -231,7 +232,7 @@ def generate_smart_caption(transcript: str, user_note: str) -> str:
         return fallback
 
     prompt = (
-        "أنت خبير تسويق ومحتوى ريلز مصري. ده النص المفرغ من فيديو مدته 2-5 دقائق:\n"
+        "أنت خبير تسويق ومحتوى ريلز مصري. ده النص المفرغ من فيديو:\n"
         f"\"{transcript[:4000]}\"\n"
         f"ملاحظة إضافية من صاحب الفيديو: {topic}\n\n"
         "اكتب رد قصير ومنظم وجاهز للنسخ (أقل من 900 حرف) باللهجة المصرية يحتوي على:\n"
@@ -278,7 +279,12 @@ def process_reel(inp: str, out: str):
     trimmed = "trimmed.mp4"
     try:
         subprocess.run(
-            ["auto-editor", inp, "--margin", "0.15sec", "-o", trimmed],
+            [
+                "auto-editor", inp,
+                "--edit", "audio:threshold=0.015",
+                "--margin", "0.3sec",
+                "-o", trimmed,
+            ],
             check=True,
         )
         src = trimmed if os.path.exists(trimmed) else inp
