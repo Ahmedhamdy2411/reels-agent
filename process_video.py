@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import json
 import base64
 import subprocess
 import requests
@@ -112,40 +113,11 @@ def get_duration(path: str) -> float:
 
 
 def fmt_ass_time(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
     h = int(seconds // 3600)
     m = int((seconds % 3600) // 60)
     s = seconds % 60
     return f"{h}:{m:02d}:{s:05.2f}"
-
-
-def parse_srt_to_ass_lines(srt_text: str):
-    lines = []
-    blocks = re.split(r"\n\s*\n", srt_text.strip())
-    for block in blocks:
-        rows = [x.strip() for x in block.splitlines() if x.strip()]
-        if len(rows) < 2:
-            continue
-        ts_idx = 0 if "-->" in rows[0] else 1
-        if ts_idx >= len(rows) or "-->" not in rows[ts_idx]:
-            continue
-        start_raw, end_raw = [p.strip() for p in rows[ts_idx].split("-->")[:2]]
-        txt = " ".join(rows[ts_idx + 1:]).strip()
-        if not txt:
-            continue
-
-        def to_ass(t):
-            t = t.replace(",", ".")
-            parts = t.split(":")
-            if len(parts) == 3:
-                return f"{int(parts[0])}:{int(parts[1]):02d}:{float(parts[2]):05.2f}"
-            if len(parts) == 2:
-                return f"0:{int(parts[0]):02d}:{float(parts[1]):05.2f}"
-            return "0:00:00.00"
-
-        lines.append(
-            f"Dialogue: 0,{to_ass(start_raw)},{to_ass(end_raw)},Reels,,0,0,0,,\u200f{txt}"
-        )
-    return lines
 
 
 def generate_arabic_ass(video_path: str, ass_path: str):
@@ -177,26 +149,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 audio_b64 = base64.b64encode(af.read()).decode("utf-8")
 
             prompt = (
-                "فرّغ كل كلمة عربية مسموعة في الصوت ده من أول ثانية لآخر ثانية بدقة تامة "
+                "فرّغ كل كلمة عربية مسموعة في الصوت ده بدقة تامة "
                 "(لو تلاوة قرآن أو كلام هادي اكتبه كامل وصحيح). "
-                "رجّع النتيجة بصيغة SRT فقط بالتوقيت الصحيح، بدون أي مقدمة أو شرح أو علامات كود."
+                "قسّم الكلام لجمل قصيرة (من 3 إلى 6 كلمات في كل جملة) "
+                "ورجّع النتيجة كـ JSON array فقط بهذا الشكل بدون أي شرح أو علامات كود:\n"
+                '[{"start": 0.0, "end": 2.5, "text": "النص القصير"}]'
             )
-            srt_text = call_gemini(
+            raw = call_gemini(
                 [
                     {"text": prompt},
                     {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}},
                 ],
                 timeout=90,
             )
-            srt_text = srt_text.replace("```srt", "").replace("```", "").strip()
-            ass_lines = parse_srt_to_ass_lines(srt_text)
-            if ass_lines:
-                with open(ass_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join([header] + ass_lines))
-                plain_text = " ".join(
-                    l.split(",,", 1)[-1].replace("\u200f", "") for l in ass_lines
-                )
-                return True, plain_text
+            m = re.search(r"\[.*\]", raw, re.S)
+            if m:
+                items = json.loads(m.group(0))
+                ass_lines = []
+                plain_parts = []
+                for item in items:
+                    txt = str(item.get("text", "")).strip().replace("\n", " ")
+                    txt = re.sub(r"\d{1,2}:\d{2}(?:[.,]\d+)?", "", txt)
+                    txt = txt.replace("-->", "").strip()
+                    if not txt:
+                        continue
+                    start = float(item.get("start", 0.0))
+                    end = float(item.get("end", start + 2.0))
+                    if end <= start:
+                        end = start + 2.0
+                    plain_parts.append(txt)
+                    ass_lines.append(
+                        f"Dialogue: 0,{fmt_ass_time(start)},{fmt_ass_time(end)},Reels,,0,0,0,,\u200f{txt}"
+                    )
+                if ass_lines:
+                    with open(ass_path, "w", encoding="utf-8") as f:
+                        f.write("\n".join([header] + ass_lines))
+                    return True, " ".join(plain_parts)
         except Exception as e:
             print(f"Gemini audio fallback to Whisper: {e}")
 
