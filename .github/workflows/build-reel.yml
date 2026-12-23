@@ -3,6 +3,9 @@ name: Build Cinematic Reel
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   process-video:
     runs-on: ubuntu-latest
@@ -27,3 +30,13 @@ jobs:
           ALLOWED_CHAT_ID: ${{ secrets.ALLOWED_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python3 process_video.py
+
+      - name: Save performance log if updated
+        run: |
+          if [ -f performance.csv ]; then
+            git config user.name "reels-agent-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add performance.csv
+            git diff --cached --quiet || git commit -m "Update performance stats"
+            git push
+          fi
