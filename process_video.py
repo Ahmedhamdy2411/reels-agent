@@ -11,6 +11,33 @@ ALLOWED_CHAT_ID = int(os.environ["ALLOWED_CHAT_ID"])
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 API = f"https://api.telegram.org/bot{TOKEN}"
 
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+]
+
+
+def call_gemini(parts: list, timeout: int = 90) -> str:
+    last_err = None
+    for model_name in GEMINI_MODELS:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        try:
+            r = requests.post(
+                url,
+                json={"contents": [{"parts": parts}]},
+                timeout=timeout,
+            )
+            r.raise_for_status()
+            return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception as e:
+            print(f"Gemini model {model_name} failed: {e}")
+            last_err = e
+    raise last_err
+
 
 def send_message(text: str):
     requests.post(
@@ -68,10 +95,7 @@ def download_telegram_file(file_id: str, out_path: str):
 
 
 def download_drive_file(url: str, out_path: str):
-    subprocess.run(
-        ["gdown", url, "-O", out_path],
-        check=True,
-    )
+    subprocess.run(["gdown", url, "-O", out_path], check=True)
 
 
 def get_duration(path: str) -> float:
@@ -152,35 +176,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             with open(audio_path, "rb") as af:
                 audio_b64 = base64.b64encode(af.read()).decode("utf-8")
 
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-            )
             prompt = (
                 "فرّغ الكلام العربي في الصوت ده بدقة تامة (بدون اختراع كلمات لو مش واضحة). "
                 "رجّع النتيجة بصيغة SRT فقط بالتوقيت الصحيح، بدون أي مقدمة أو شرح أو علامات كود."
             )
-            r = requests.post(
-                url,
-                json={
-                    "contents": [
-                        {
-                            "parts": [
-                                {"text": prompt},
-                                {
-                                    "inline_data": {
-                                        "mime_type": "audio/mp3",
-                                        "data": audio_b64,
-                                    }
-                                },
-                            ]
-                        }
-                    ]
-                },
+            srt_text = call_gemini(
+                [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "audio/mpeg", "data": audio_b64}},
+                ],
                 timeout=90,
             )
-            r.raise_for_status()
-            srt_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
             srt_text = srt_text.replace("```srt", "").replace("```", "").strip()
             ass_lines = parse_srt_to_ass_lines(srt_text)
             if ass_lines:
@@ -234,17 +240,7 @@ def generate_smart_caption(transcript: str, user_note: str) -> str:
         "3) 8 هاشتاجز مناسبة (عربي وإنجليزي)."
     )
     try:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        )
-        r = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=30,
-        )
-        r.raise_for_status()
-        ai_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        ai_text = call_gemini([{"text": prompt}], timeout=30)
         return f"✅ الريلز جاهز!\n\n{ai_text}"[:1000]
     except Exception:
         return fallback
