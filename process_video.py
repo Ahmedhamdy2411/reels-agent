@@ -68,7 +68,7 @@ def download_telegram_file(file_id: str, out_path: str):
 
 def download_drive_file(url: str, out_path: str):
     subprocess.run(
-        ["gdown", "--fuzzy", url, "-O", out_path],
+        ["gdown",  url, "-O", out_path],
         check=True,
     )
 
