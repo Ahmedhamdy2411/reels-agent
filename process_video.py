@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import subprocess
 import requests
@@ -18,7 +19,12 @@ def send_message(text: str):
     )
 
 
-def get_latest_video():
+def extract_drive_url(text: str):
+    m = re.search(r"https?://drive\.google\.com/\S+", text or "")
+    return m.group(0) if m else None
+
+
+def get_latest_source():
     r = requests.get(f"{API}/getUpdates", params={"timeout": 10}, timeout=30)
     r.raise_for_status()
     updates = r.json().get("result", [])
@@ -27,26 +33,57 @@ def get_latest_video():
         chat_id = (msg.get("chat") or {}).get("id")
         if chat_id != ALLOWED_CHAT_ID:
             continue
+
+        text = (msg.get("text") or "").strip()
+        drive_url = extract_drive_url(text)
+        if drive_url:
+            note = text.replace(drive_url, "").strip()
+            return {"type": "drive", "value": drive_url, "note": note}
+
         video = msg.get("video")
         if not video:
             doc = msg.get("document") or {}
             if (doc.get("mime_type") or "").startswith("video/"):
                 video = doc
         if video:
-            return video["file_id"], msg.get("caption") or ""
-    return None, ""
+            return {
+                "type": "telegram",
+                "value": video["file_id"],
+                "note": (msg.get("caption") or "").strip(),
+            }
+    return None
 
 
-def download_file(file_id: str, out_path: str):
+def download_telegram_file(file_id: str, out_path: str):
     r = requests.get(f"{API}/getFile", params={"file_id": file_id}, timeout=30)
     r.raise_for_status()
     file_path = r.json()["result"]["file_path"]
     dl_url = f"https://api.telegram.org/file/bot{TOKEN}/{file_path}"
-    with requests.get(dl_url, stream=True, timeout=120) as resp:
+    with requests.get(dl_url, stream=True, timeout=180) as resp:
         resp.raise_for_status()
         with open(out_path, "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
                 f.write(chunk)
+
+
+def download_drive_file(url: str, out_path: str):
+    subprocess.run(
+        ["gdown", "--fuzzy", url, "-O", out_path],
+        check=True,
+    )
+
+
+def get_duration(path: str) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ],
+        text=True,
+    ).strip()
+    return max(float(out), 1.0)
 
 
 def fmt_ass_time(seconds: float) -> str:
@@ -103,8 +140,8 @@ def generate_smart_caption(transcript: str, user_note: str) -> str:
         return fallback
 
     prompt = (
-        "أنت خبير تسويق ومحتوى ريلز مصري. ده النص المفرغ من فيديو ريلز:\n"
-        f"\"{transcript[:3000]}\"\n"
+        "أنت خبير تسويق ومحتوى ريلز مصري. ده النص المفرغ من فيديو مدته 2-5 دقائق:\n"
+        f"\"{transcript[:4000]}\"\n"
         f"ملاحظة إضافية من صاحب الفيديو: {topic}\n\n"
         "اكتب رد قصير ومنظم وجاهز للنسخ (أقل من 900 حرف) باللهجة المصرية يحتوي على:\n"
         "1) 3 أفكار Hook قوية جداً لأول 3 ثواني مبنية على كلام الفيديو نفسه.\n"
@@ -126,6 +163,34 @@ def generate_smart_caption(transcript: str, user_note: str) -> str:
         return f"✅ الريلز جاهز!\n\n{ai_text}"[:1000]
     except Exception:
         return fallback
+
+
+def ensure_under_telegram_limit(path: str, max_mb: float = 47.0) -> str:
+    size_mb = os.path.getsize(path) / (1024 * 1024)
+    if size_mb <= max_mb:
+        return path
+
+    duration = get_duration(path)
+    total_kbps = int((42 * 8 * 1024) / duration)
+    audio_kbps = 128
+    video_kbps = max(total_kbps - audio_kbps, 400)
+    compressed = "reel_telegram.mp4"
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", path,
+            "-c:v", "libx264", "-preset", "fast",
+            "-b:v", f"{video_kbps}k",
+            "-maxrate", f"{int(video_kbps * 1.2)}k",
+            "-bufsize", f"{video_kbps * 2}k",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", f"{audio_kbps}k",
+            "-movflags", "+faststart",
+            compressed,
+        ],
+        check=True,
+    )
+    return compressed
 
 
 def process_reel(inp: str, out: str):
@@ -169,15 +234,16 @@ def process_reel(inp: str, out: str):
             "ffmpeg", "-y", "-i", src,
             "-vf", vf,
             "-af", af,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
+            "-c:a", "aac", "-b:a", "160k",
             "-movflags", "+faststart",
             out,
         ],
         check=True,
     )
-    return transcript
+    final_path = ensure_under_telegram_limit(out)
+    return final_path, transcript
 
 
 def send_video(path: str, caption: str):
@@ -190,22 +256,26 @@ def send_video(path: str, caption: str):
                 "supports_streaming": "true",
             },
             files={"video": f},
-            timeout=180,
+            timeout=300,
         )
         r.raise_for_status()
 
 
 def main():
-    file_id, user_note = get_latest_video()
-    if not file_id:
-        send_message("ما لقيتش فيديو جديد في الشات. ابعت فيديو أقل من 20MB وشغّل الـ Workflow تاني.")
+    source = get_latest_source()
+    if not source:
+        send_message("ما لقيتش فيديو أو رابط Google Drive جديد في الشات.")
         sys.exit(0)
 
-    send_message("استلمت الفيديو، جاري المونتاج والكابشن العربي وكتابة الهوكات بالذكاء الاصطناعي...")
-    download_file(file_id, "input.mp4")
-    transcript = process_reel("input.mp4", "reel_ready.mp4")
-    caption = generate_smart_caption(transcript, user_note)
-    send_video("reel_ready.mp4", caption)
+    send_message("استلمت المصدر، جاري التحميل والمونتاج والكابشن العربي وكتابة الهوكات...")
+    if source["type"] == "drive":
+        download_drive_file(source["value"], "input.mp4")
+    else:
+        download_telegram_file(source["value"], "input.mp4")
+
+    final_video, transcript = process_reel("input.mp4", "reel_ready.mp4")
+    caption = generate_smart_caption(transcript, source["note"])
+    send_video(final_video, caption)
 
 
 if __name__ == "__main__":
